@@ -9242,10 +9242,36 @@ static void arm_cpu_do_interrupt_aarch32_hyp(CPUState *cs)
     take_aarch32_exception(env, ARM_CPU_MODE_HYP, mask, 0, addr);
 }
 
+/*
+ * True if the pending abort is an external abort, going by its fault status.
+ */
+static bool aarch32_abort_is_external(CPUARMState *env)
+{
+    uint32_t fsr = env->exception.fsr;
+
+    if (extended_addresses_enabled(env)) {
+        fsr &= 0x3f;
+        return fsr == 0x10 || fsr == 0x11 || (fsr >= 0x14 && fsr <= 0x17);
+    }
+    fsr &= 0x40f;
+    return fsr == 0x008 || fsr == 0x00c || fsr == 0x00e || fsr == 0x406;
+}
+
+/*
+ * SCR.EA routes external aborts to Monitor mode, which reports them in the
+ * Secure copies of the fault registers.
+ */
+static bool aarch32_abort_to_monitor(CPUARMState *env)
+{
+    return arm_feature(env, ARM_FEATURE_EL3) && !arm_el_is_aa64(env, 3) &&
+           (env->cp15.scr_el3 & SCR_EA) && aarch32_abort_is_external(env);
+}
+
 static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
     CPUARMState *env = &cpu->env;
+    bool to_mon;
     uint32_t addr;
     uint32_t mask;
     int new_mode;
@@ -9321,24 +9347,30 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
     case EXCP_BKPT:
         /* Fall through to prefetch abort.  */
     case EXCP_PREFETCH_ABORT:
-        A32_BANKED_CURRENT_REG_SET(env, ifsr, env->exception.fsr);
-        A32_BANKED_CURRENT_REG_SET(env, ifar, env->exception.vaddress);
+        to_mon = aarch32_abort_to_monitor(env);
+        A32_BANKED_REG_SET(env, ifsr, to_mon || arm_is_secure(env),
+                           env->exception.fsr);
+        A32_BANKED_REG_SET(env, ifar, to_mon || arm_is_secure(env),
+                           env->exception.vaddress);
         qemu_log_mask(CPU_LOG_INT, "...with IFSR 0x%x IFAR 0x%x\n",
                       env->exception.fsr, (uint32_t)env->exception.vaddress);
-        new_mode = ARM_CPU_MODE_ABT;
+        new_mode = to_mon ? ARM_CPU_MODE_MON : ARM_CPU_MODE_ABT;
         addr = 0x0c;
-        mask = CPSR_A | CPSR_I;
+        mask = CPSR_A | CPSR_I | (to_mon ? CPSR_F : 0);
         offset = 4;
         break;
     case EXCP_DATA_ABORT:
-        A32_BANKED_CURRENT_REG_SET(env, dfsr, env->exception.fsr);
-        A32_BANKED_CURRENT_REG_SET(env, dfar, env->exception.vaddress);
+        to_mon = aarch32_abort_to_monitor(env);
+        A32_BANKED_REG_SET(env, dfsr, to_mon || arm_is_secure(env),
+                           env->exception.fsr);
+        A32_BANKED_REG_SET(env, dfar, to_mon || arm_is_secure(env),
+                           env->exception.vaddress);
         qemu_log_mask(CPU_LOG_INT, "...with DFSR 0x%x DFAR 0x%x\n",
                       env->exception.fsr,
                       (uint32_t)env->exception.vaddress);
-        new_mode = ARM_CPU_MODE_ABT;
+        new_mode = to_mon ? ARM_CPU_MODE_MON : ARM_CPU_MODE_ABT;
         addr = 0x10;
-        mask = CPSR_A | CPSR_I;
+        mask = CPSR_A | CPSR_I | (to_mon ? CPSR_F : 0);
         offset = 8;
         break;
     case EXCP_IRQ:

@@ -15,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/timer.h"
 #include "system/runstate.h"
 #include "hw/core/sysbus.h"
@@ -25,6 +26,7 @@
 #include "hw/core/qdev-clock.h"
 #include "qom/object.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/zynq_tz_ddr.h"
 #include "qapi/error.h"
 
 #ifndef ZYNQ_SLCR_ERR_DEBUG
@@ -128,6 +130,9 @@ REG32(BOOT_MODE, 0x25c)
 REG32(APU_CTRL, 0x300)
 REG32(WDT_CLK_SEL, 0x304)
 
+REG32(TZ_OCM_RAM0, 0x400)
+REG32(TZ_OCM_RAM1, 0x404)
+REG32(TZ_DDR_RAM, 0x430)
 REG32(TZ_DMA_NS, 0x440)
 REG32(TZ_DMA_IRQ_NS, 0x444)
 REG32(TZ_DMA_PERIPH_NS, 0x448)
@@ -207,6 +212,9 @@ struct ZynqSLCRState {
     Clock *uart0_ref_clk;
     Clock *uart1_ref_clk;
     uint8_t boot_mode;
+
+    ZynqTZDDR *tz_ddr_fw;
+    ZynqTZDDR *tz_ocm_fw;
 };
 
 /*
@@ -332,6 +340,15 @@ static void zynq_slcr_ps_clk_callback(void *opaque, ClockEvent event)
     zynq_slcr_propagate_clocks(s);
 }
 
+static void zynq_slcr_update_tz_ocm(ZynqSLCRState *s)
+{
+    if (s->tz_ocm_fw) {
+        zynq_tz_ddr_set_ns_mask(s->tz_ocm_fw,
+                                deposit64(s->regs[R_TZ_OCM_RAM0], 32, 32,
+                                          s->regs[R_TZ_OCM_RAM1]));
+    }
+}
+
 static void zynq_slcr_reset_init(Object *obj, ResetType type)
 {
     ZynqSLCRState *s = ZYNQ_SLCR(obj);
@@ -429,6 +446,13 @@ static void zynq_slcr_reset_init(Object *obj, ResetType type)
                           = 0x00000e00;
 
     s->regs[R_DDRIOB_DCI_CTRL] = 0x00000020;
+
+    s->regs[R_TZ_OCM_RAM0] = s->regs[R_TZ_OCM_RAM1] = 0;
+    zynq_slcr_update_tz_ocm(s);
+    s->regs[R_TZ_DDR_RAM] = 0;
+    if (s->tz_ddr_fw) {
+        zynq_tz_ddr_set_ns_mask(s->tz_ddr_fw, 0);
+    }
 }
 
 static void zynq_slcr_reset_hold(Object *obj, ResetType type)
@@ -485,6 +509,8 @@ static bool zynq_slcr_check_offset(hwaddr offset, bool rnw)
     case R_REBOOT_STATUS:
     case R_APU_CTRL:
     case R_WDT_CLK_SEL:
+    case R_TZ_OCM_RAM0 ... R_TZ_OCM_RAM1:
+    case R_TZ_DDR_RAM:
     case R_TZ_DMA_NS ... R_TZ_DMA_PERIPH_NS:
     case R_DDR_URGENT:
     case R_DDR_URGENT_SEL:
@@ -511,26 +537,58 @@ static bool zynq_slcr_check_offset(hwaddr offset, bool rnw)
     }
 }
 
-static uint64_t zynq_slcr_read(void *opaque, hwaddr offset,
-    unsigned size)
+static inline bool zynq_slcr_attrs_secure(MemTxAttrs attrs)
+{
+    return attrs.unspecified || attrs.secure;
+}
+
+/*
+ * The whole SLCR is secure-only: on a Zynq-7020 a non-secure access ends in
+ * an external abort (measured at offsets 0x008 and 0x430).
+ */
+static MemTxResult zynq_slcr_refuse(hwaddr offset, const char *what)
+{
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "zynq_slcr: NS %s at 0x%" HWADDR_PRIx " refused\n",
+                  what, offset);
+    return MEMTX_DECODE_ERROR;
+}
+
+static MemTxResult zynq_slcr_read(void *opaque, hwaddr offset,
+                                  uint64_t *data, unsigned size,
+                                  MemTxAttrs attrs)
 {
     ZynqSLCRState *s = opaque;
+    uint32_t ret;
+
+    if (!zynq_slcr_attrs_secure(attrs)) {
+        *data = 0;
+        return zynq_slcr_refuse(offset, "read");
+    }
+
     offset /= 4;
-    uint32_t ret = s->regs[offset];
+    ret = s->regs[offset];
 
     if (!zynq_slcr_check_offset(offset, true)) {
         qemu_log_mask(LOG_GUEST_ERROR, "zynq_slcr: Invalid read access to "
                       " addr %" HWADDR_PRIx "\n", offset * 4);
+        ret = 0;
     }
 
     DB_PRINT("addr: %08" HWADDR_PRIx " data: %08" PRIx32 "\n", offset * 4, ret);
-    return ret;
+    *data = ret;
+    return MEMTX_OK;
 }
 
-static void zynq_slcr_write(void *opaque, hwaddr offset,
-                          uint64_t val, unsigned size)
+static MemTxResult zynq_slcr_write(void *opaque, hwaddr offset,
+                                   uint64_t val, unsigned size,
+                                   MemTxAttrs attrs)
 {
     ZynqSLCRState *s = (ZynqSLCRState *)opaque;
+
+    if (!zynq_slcr_attrs_secure(attrs)) {
+        return zynq_slcr_refuse(offset, "write");
+    }
     offset /= 4;
 
     DB_PRINT("addr: %08" HWADDR_PRIx " data: %08" PRIx64 "\n", offset * 4, val);
@@ -538,13 +596,13 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
     if (!zynq_slcr_check_offset(offset, false)) {
         qemu_log_mask(LOG_GUEST_ERROR, "zynq_slcr: Invalid write access to "
                       "addr %" HWADDR_PRIx "\n", offset * 4);
-        return;
+        return MEMTX_OK;
     }
 
     switch (offset) {
     case R_SCL:
         s->regs[R_SCL] = val & 0x1;
-        return;
+        return MEMTX_OK;
     case R_LOCK:
         if ((val & 0xFFFF) == XILINX_LOCK_KEY) {
             DB_PRINT("XILINX LOCK 0xF8000000 + 0x%x <= 0x%x\n", (int)offset,
@@ -554,7 +612,7 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
             DB_PRINT("WRONG XILINX LOCK KEY 0xF8000000 + 0x%x <= 0x%x\n",
                 (int)offset, (unsigned)val & 0xFFFF);
         }
-        return;
+        return MEMTX_OK;
     case R_UNLOCK:
         if ((val & 0xFFFF) == XILINX_UNLOCK_KEY) {
             DB_PRINT("XILINX UNLOCK 0xF8000000 + 0x%x <= 0x%x\n", (int)offset,
@@ -564,7 +622,7 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
             DB_PRINT("WRONG XILINX UNLOCK KEY 0xF8000000 + 0x%x <= 0x%x\n",
                 (int)offset, (unsigned)val & 0xFFFF);
         }
-        return;
+        return MEMTX_OK;
 
     case R_DDRIOB_DCI_CTRL:
         if (!FIELD_EX32(val, DDRIOB_DCI_CTRL, RESET) &&
@@ -589,7 +647,7 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
     if (s->regs[R_LOCKSTA]) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "SCLR registers are locked. Unlock them first\n");
-        return;
+        return MEMTX_OK;
     }
     s->regs[offset] = val;
 
@@ -597,6 +655,16 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
     case R_PSS_RST_CTRL:
         if (FIELD_EX32(val, PSS_RST_CTRL, SOFT_RST)) {
             qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        }
+        break;
+    case R_TZ_OCM_RAM0:
+    case R_TZ_OCM_RAM1:
+        zynq_slcr_update_tz_ocm(s);
+        break;
+    case R_TZ_DDR_RAM:
+        s->regs[R_TZ_DDR_RAM] &= 0xFFFF;
+        if (s->tz_ddr_fw) {
+            zynq_tz_ddr_set_ns_mask(s->tz_ddr_fw, s->regs[R_TZ_DDR_RAM]);
         }
         break;
     case R_IO_PLL_CTRL:
@@ -607,11 +675,12 @@ static void zynq_slcr_write(void *opaque, hwaddr offset,
         zynq_slcr_propagate_clocks(s);
         break;
     }
+    return MEMTX_OK;
 }
 
 static const MemoryRegionOps slcr_ops = {
-    .read = zynq_slcr_read,
-    .write = zynq_slcr_write,
+    .read_with_attrs = zynq_slcr_read,
+    .write_with_attrs = zynq_slcr_write,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
@@ -642,10 +711,23 @@ static void zynq_slcr_init(Object *obj)
     qdev_init_clocks(DEVICE(obj), zynq_slcr_clocks);
 }
 
+static int zynq_slcr_post_load(void *opaque, int version_id)
+{
+    ZynqSLCRState *s = ZYNQ_SLCR(opaque);
+
+    zynq_slcr_update_tz_ocm(s);
+    if (s->tz_ddr_fw) {
+        zynq_tz_ddr_set_ns_mask(s->tz_ddr_fw,
+                                s->regs[R_TZ_DDR_RAM] & 0xFFFF);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_zynq_slcr = {
     .name = "zynq_slcr",
     .version_id = 3,
     .minimum_version_id = 2,
+    .post_load = zynq_slcr_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, ZynqSLCRState, ZYNQ_SLCR_NUM_REGS),
         VMSTATE_CLOCK_V(ps_clk, ZynqSLCRState, 3),
@@ -655,6 +737,10 @@ static const VMStateDescription vmstate_zynq_slcr = {
 
 static const Property zynq_slcr_props[] = {
     DEFINE_PROP_UINT8("boot-mode", ZynqSLCRState, boot_mode, 1),
+    DEFINE_PROP_LINK("tz-ddr-fw", ZynqSLCRState, tz_ddr_fw,
+                     TYPE_ZYNQ_TZ_DDR, ZynqTZDDR *),
+    DEFINE_PROP_LINK("tz-ocm-fw", ZynqSLCRState, tz_ocm_fw,
+                     TYPE_ZYNQ_TZ_DDR, ZynqTZDDR *),
 };
 
 static void zynq_slcr_class_init(ObjectClass *klass, const void *data)

@@ -35,6 +35,8 @@
 #include "hw/cpu/a9mpcore.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/misc/unimp.h"
+#include "hw/misc/zynq_tz_ddr.h"
+#include "hw/misc/zynq_security6.h"
 #include "system/reset.h"
 #include "qom/object.h"
 #include "exec/tswap.h"
@@ -203,7 +205,7 @@ static void zynq_init(MachineState *machine)
     ZynqMachineState *zynq_machine = ZYNQ_MACHINE(machine);
     MemoryRegion *address_space_mem = get_system_memory();
     MemoryRegion *ocm_ram = g_new(MemoryRegion, 1);
-    DeviceState *dev, *slcr;
+    DeviceState *dev, *slcr, *tzddr, *tzocm;
     SysBusDevice *busdev;
     qemu_irq pic[GIC_EXT_IRQS];
     int n;
@@ -228,13 +230,26 @@ static void zynq_init(MachineState *machine)
         zynq_machine->cpu[n] = ARM_CPU(cpuobj);
     }
 
-    /* DDR remapped to address zero.  */
-    memory_region_add_subregion(address_space_mem, 0, machine->ram);
+    /* DDR remapped to address zero, behind the TZ_DDR_RAM firewall.  */
+    tzddr = qdev_new(TYPE_ZYNQ_TZ_DDR);
+    object_property_set_link(OBJECT(tzddr), "downstream",
+                             OBJECT(machine->ram), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(tzddr), &error_fatal);
+    memory_region_add_subregion(address_space_mem, 0,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(tzddr), 0));
 
     /* 256K of on-chip memory */
     memory_region_init_ram(ocm_ram, NULL, "zynq.ocm_ram", 256 * KiB,
                            &error_fatal);
-    memory_region_add_subregion(address_space_mem, 0xFFFC0000, ocm_ram);
+    tzocm = qdev_new(TYPE_ZYNQ_TZ_DDR);
+    object_property_set_link(OBJECT(tzocm), "downstream", OBJECT(ocm_ram),
+                             &error_fatal);
+    qdev_prop_set_uint32(tzocm, "section-size", 4 * KiB);
+    qdev_prop_set_uint32(tzocm, "num-sections", 64);
+    qdev_prop_set_string(tzocm, "label", "zynq-tz-ocm");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(tzocm), &error_fatal);
+    memory_region_add_subregion(address_space_mem, 0xFFFC0000,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(tzocm), 0));
 
     DriveInfo *dinfo = drive_get(IF_PFLASH, 0, 0);
 
@@ -254,6 +269,10 @@ static void zynq_init(MachineState *machine)
 
     /* Create slcr, keep a pointer to connect clocks */
     slcr = qdev_new("xilinx-zynq_slcr");
+    object_property_set_link(OBJECT(slcr), "tz-ddr-fw", OBJECT(tzddr),
+                             &error_fatal);
+    object_property_set_link(OBJECT(slcr), "tz-ocm-fw", OBJECT(tzocm),
+                             &error_fatal);
     qdev_connect_clock_in(slcr, "ps_clk", zynq_machine->ps_clk);
     qdev_prop_set_uint8(slcr, "boot-mode", zynq_machine->boot_mode);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(slcr), &error_fatal);
@@ -386,6 +405,13 @@ static void zynq_init(MachineState *machine)
     create_unimplemented_device("zynq.gpio", 0xE000A000, 4 * KiB);
     create_unimplemented_device("zynq.smcc", 0xE000E000, 4 * KiB);
 
+    /* Security6 APB slave control and its secure test peripheral */
+    dev = qdev_new(TYPE_ZYNQ_SECURITY6);
+    busdev = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(busdev, &error_fatal);
+    sysbus_mmio_map(busdev, 0, 0xE0200000);
+    sysbus_mmio_map(busdev, 1, 0xE0201000);
+
     /* Direct Memory Access Controller, PL330, Non-Secure Mode */
     create_unimplemented_device("zynq.dma_ns", 0xF8004000, 4 * KiB);
 
@@ -444,6 +470,8 @@ static void zynq_init(MachineState *machine)
     zynq_machine->bootinfo.ram_size = machine->ram_size;
     zynq_machine->bootinfo.board_id = 0xd32;
     zynq_machine->bootinfo.loader_start = 0;
+    /* As on hardware, Linux runs in the Secure state: DDR is secure at reset. */
+    zynq_machine->bootinfo.secure_boot = true;
     zynq_machine->bootinfo.board_setup_addr = BOARD_SETUP_ADDR;
     zynq_machine->bootinfo.write_board_setup = zynq_write_board_setup;
 
@@ -462,7 +490,7 @@ static void zynq_machine_class_init(ObjectClass *oc, const void *data)
     mc->desc = "Xilinx Zynq 7000 Platform Baseboard for Cortex-A9";
     mc->init = zynq_init;
     mc->max_cpus = ZYNQ_MAX_CPUS;
-    mc->ignore_memory_transaction_failures = true;
+    mc->ignore_memory_transaction_failures = false;
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_id = "zynq.ext_ram";
     prop = object_class_property_add_str(oc, "boot-mode", NULL,
